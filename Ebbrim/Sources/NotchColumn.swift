@@ -10,12 +10,18 @@ import SwiftUI
 struct NotchColumn: View {
     let items: [NotchLayout.PillItem]
     let serverCount: Int
+    var chats = ChatSummary()
+    /// A chat whose turn just ended: the Chats chip grows into the island.
+    var chatNotice: ChatItem? = nil
     let activity: ActivityTracker.Activity?
     let right: Bool
     /// 0 = docked on its edge, 1 = lifted off it while dragged (fully round, no flares).
     var detach: CGFloat = 0
     /// Each provider's level (same as its hover card): sets the pill colors.
     var levels: [ProviderKind: UsageLevel] = [:]
+    /// 0 = tucked away as a curve … 1 = out.
+    var drop: CGFloat = 1
+    var rest = Drop.rest
 
     @State private var bulgeW: CGFloat = 130
     @State private var lastPanel = IslandPanel(rect: .zero, radius: 12)
@@ -23,6 +29,7 @@ struct NotchColumn: View {
     private typealias L = NotchLayout
 
     private var expandedIndex: Int? {
+        if chatNotice != nil { return items.firstIndex(of: .chats) }
         guard let a = activity else { return nil }
         return items.firstIndex { if case .provider(let p) = $0 { return p.kind == a.kind }; return false }
     }
@@ -35,6 +42,17 @@ struct NotchColumn: View {
                     ProviderBlock(provider: p, level: levels[p.kind] ?? .normal,
                                   activity: activity?.kind == p.kind ? activity : nil,
                                   onBulgeWidth: { bulgeW = $0 })
+                case .chats:
+                    if let n = chatNotice {
+                        ChatIslandInfo(chat: n, onWidth: { bulgeW = $0 })
+                            .frame(width: L.contentW, height: L.chipH, alignment: .leading)
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.85, anchor: .leading))
+                                    .animation(.smooth(duration: 0.22).delay(0.05)),
+                                removal: .opacity.animation(.smooth(duration: 0.09))))
+                    } else {
+                        ChatsChipFace(summary: chats)
+                    }
                 case .servers:
                     ServersChip(count: serverCount)
                 case .connect(let k):
@@ -58,11 +76,13 @@ struct NotchColumn: View {
         .padding(.leading, L.padEdge)
         .padding(.trailing, L.padInner)
         .frame(width: L.columnWidth, height: L.columnH(items), alignment: .top)
+        .modifier(InDrop(drop: drop, edge: right ? .right : .left, corner: L.cornerRadius))
         .background(
-            NotchShape(radius: L.cornerRadius,
-                       panel: currentPanel ?? lastPanel,
-                       progress: currentPanel == nil ? 0 : 1,
-                       detach: detach)
+            PillShape(notch: NotchShape(radius: L.cornerRadius,
+                                        panel: currentPanel ?? lastPanel,
+                                        progress: currentPanel == nil ? 0 : 1,
+                                        detach: detach),
+                      drop: drop)
                 .fill(Color.black)
                 .scaleEffect(x: right ? -1 : 1)          // mirror for the right edge
                 .environment(\.layoutDirection, .leftToRight)
@@ -82,11 +102,13 @@ struct NotchColumn: View {
     /// The bulge, in column coordinates (left-edge frame): it covers the
     /// expanded block's info rows.
     private var bulgeRect: CGRect {
-        let blockTop = L.itemTop(expandedIndex ?? 0, items)
-        let infoTop = blockTop + L.blockH - L.infoH
+        let i = expandedIndex ?? 0
+        let blockTop = L.itemTop(i, items)
+        let h = items.indices.contains(i) ? items[i].height : L.blockH
+        let infoTop = blockTop + h - min(h, L.infoH)
         let colH = L.columnH(items)
         let top = infoTop - 6
-        var bottom = min(colH, blockTop + L.blockH + 7)
+        var bottom = min(colH, blockTop + h + 7)
         // Too close to the pill's end for a fillet: run the bulge flush to it.
         if colH - bottom < L.cornerRadius + 17.5 { bottom = colH }
         return CGRect(x: 0, y: top, width: L.padEdge + bulgeW + L.padInner, height: bottom - top)
@@ -125,7 +147,7 @@ private struct ProviderBlock: View {
                 .frame(maxWidth: .infinity)
 
             if let a = activity {
-                info(a)
+                LimitIslandInfo(alert: a, onWidth: onBulgeWidth)
                     .frame(width: L.contentW, height: L.infoH, alignment: .leading)
                     .transition(.asymmetric(
                         insertion: .opacity.combined(with: .scale(scale: 0.85, anchor: .leading))
@@ -169,12 +191,18 @@ private struct ProviderBlock: View {
                 .foregroundStyle(Theme.yellow)
         }
     }
+}
 
-    /// The bulge content: badge + logo row. Wider than the column on purpose.
-    /// The island is an alert: yellow when the session is at risk, red when critical.
-    private func info(_ a: ActivityTracker.Activity) -> some View {
+/// The limit alert: badge + logo row. Wider than the column on purpose.
+/// Yellow when the session is at risk, red when critical.
+struct LimitIslandInfo: View {
+    let alert: ActivityTracker.Activity
+    let onWidth: (CGFloat) -> Void
+
+    var body: some View {
+        let a = alert
         let c = a.severity == .critical ? Theme.red : Theme.yellow
-        return VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(a.headline)
                 .font(Theme.notchFont.weight(.medium))
                 .foregroundStyle(.white)
@@ -183,7 +211,7 @@ private struct ProviderBlock: View {
                 .background(c.opacity(a.severity == .critical ? 0.45 : 0.32),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             HStack(spacing: 10) {
-                ProviderLogo(kind: provider.kind, color: c)
+                ProviderLogo(kind: a.kind, color: c)
                 TimelineView(.periodic(from: .now, by: 30)) { ctx in
                     Text(a.resetText(now: ctx.date))
                         .font(Theme.notchFont)
@@ -193,7 +221,25 @@ private struct ProviderBlock: View {
             .padding(.horizontal, 2)
         }
         .fixedSize()
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { onBulgeWidth($0) }
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { onWidth($0) }
+    }
+}
+
+/// The island on the bottom edge: the row is too flat to grow, so it floats a
+/// little above the block it speaks for.
+struct FloatingIsland: View {
+    let chat: ChatItem?
+    let alert: ActivityTracker.Activity?
+
+    var body: some View {
+        Group {
+            if let chat { ChatIslandInfo(chat: chat, onWidth: { _ in }) }
+            else if let alert { LimitIslandInfo(alert: alert, onWidth: { _ in }) }
+        }
+        .padding(7)
+        .background(.black, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.3), radius: 12, y: 5)
     }
 }
 
@@ -484,8 +530,11 @@ struct NotchShape: Shape {
 struct NotchRow: View {
     let items: [NotchLayout.PillItem]
     let serverCount: Int
+    var chats = ChatSummary()
     var detach: CGFloat = 0
     var levels: [ProviderKind: UsageLevel] = [:]
+    var drop: CGFloat = 1
+    var rest = Drop.rest
 
     private typealias L = NotchLayout
 
@@ -503,6 +552,7 @@ struct NotchRow: View {
                     } icon: {
                         ProviderLogo(kind: k, color: Theme.notchMuted)
                     }
+                    case .chats: ChatsChipFace(summary: chats, horizontal: true)
                     case .servers: RowChip(dim: serverCount == 0) {
                         Text(verbatim: "\(serverCount)").font(Theme.notchFont.monospacedDigit())
                             .foregroundStyle(.white.opacity(serverCount == 0 ? 0.45 : 0.75))
@@ -520,12 +570,14 @@ struct NotchRow: View {
         .padding(.leading, L.startPad(items, true))
         .padding(.trailing, L.padEnd(true))
         .frame(width: len, height: t, alignment: .leading)
+        .modifier(InDrop(drop: drop, edge: .bottom, corner: L.rowCorner))
         .background {
             // Corner = chip corner 7 + inset 4, so the last chip's corner runs
             // parallel to the pill's: the same 4 pt gap all the way round.
             // (While dragged it rounds fully into a capsule.)
-            NotchShape(radius: L.rowCorner + (t / 2 - L.rowCorner) * detach,
-                       panel: IslandPanel(rect: .zero, radius: 12), progress: 0, detach: detach)
+            PillShape(notch: NotchShape(radius: L.rowCorner + (t / 2 - L.rowCorner) * detach,
+                                        panel: IslandPanel(rect: .zero, radius: 12), progress: 0, detach: detach),
+                      drop: drop)
                 .fill(Color.black)
                 .frame(width: t, height: len)
                 .rotationEffect(.degrees(-90))

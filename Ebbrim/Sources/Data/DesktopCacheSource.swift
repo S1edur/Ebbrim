@@ -103,8 +103,8 @@ final class DesktopCacheSource {
         usageKey.firstMatch(in: key, range: NSRange(key.startIndex..., in: key)) != nil
     }
 
-    /// The newest `limit` regular files whose cached URL is a usage endpoint.
-    private static func scan(_ dir: URL, limit: Int) -> Set<URL> {
+    /// The newest `limit` regular files whose cached URL is a usage endpoint (or what `matching` says).
+    static func scan(_ dir: URL, limit: Int, matching: (String) -> Bool = isUsageKey) -> Set<URL> {
         let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey]
         guard let all = try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return [] }
@@ -117,7 +117,7 @@ final class DesktopCacheSource {
             guard let h = FileHandle(forReadingAtPath: url.path) else { continue }
             let head = h.readData(ofLength: 600)
             try? h.close()
-            if let key = SimpleCacheEntry.key(fromHeader: head), isUsageKey(key) { found.insert(url) }
+            if let key = SimpleCacheEntry.key(fromHeader: head), matching(key) { found.insert(url) }
         }
         return found
     }

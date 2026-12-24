@@ -9,6 +9,11 @@ and shows how much of your 5-hour session and your weekly limit you have used
 in Claude and in Codex, and how fast you are using it. It also lists the
 local dev servers you have running.
 
+It also keeps an eye on your chats (Claude, Claude Code, Codex and ChatGPT):
+which ones wait for your answer, which are still working, and the last few you
+read. Click one to open it. If you'd rather not see any of it, Ebbrim can tuck
+itself into the edge and come out when you hover, or when something needs you.
+
 It needs no login, no token and no password, and it never goes online itself.
 
 About: https://www.rudenkod.com/work/ebbrim
@@ -77,9 +82,12 @@ touched.
 
 | Source | How | Set-up |
 |---|---|---|
-| **Claude** | The usage record Claude Desktop already keeps in its own cache on your Mac (`~/Library/Application Support/Claude/Cache`). Only that one record is read. Desktop refreshes it about every 2 minutes while you use it. | None, if you use Claude Desktop |
+| **Claude** | The usage record Claude Desktop already keeps in its own cache on your Mac (`~/Library/Application Support/Claude/Cache`). For the limits, only that one record is read. Desktop refreshes it about every 2 minutes while you use it. | None, if you use Claude Desktop |
 | **Codex** | Asks the helper that ships inside the Codex app (`codex app-server`) for your rate limits. Codex contacts OpenAI with its own login; Ebbrim never sees it. | None, if Codex is installed |
 | **Claude Code in Terminal** (optional) | A status line command that saves the limits Claude Code already prints. Ebbrim adds it to `~/.claude/settings.json` only when you click **Connect**, keeps your own status line working, and restores it on **Disconnect**. | One click |
+| **Coding chats** | Titles, questions and whether a chat is working, from the files Claude Desktop, Claude Code and Codex keep on this Mac. | None, can be turned off |
+| **Claude chats** | The newest page of your chat list in the same Claude Desktop cache: names, summaries, and when a chat was answered and read. Only as fresh as Desktop's last look at the list. | None, can be turned off |
+| **ChatGPT chats** | Names, and which chats are being answered, from the ChatGPT app's own database (`~/.codex/sqlite/codex.db`), opened read-only. | None, can be turned off |
 | **Local servers** | Lists processes listening on local ports. | None, can be turned off |
 
 Ebbrim keeps no token, no Keychain item and no password. It has no network
@@ -95,7 +103,7 @@ no plan badge otherwise.
 - Claude numbers come from Claude Desktop, so they update when Desktop does.
   When Desktop is closed for a while, Ebbrim shows how old the numbers are
   instead of pretending they are live.
-- Ebbrim reads formats that Claude Desktop and Codex do not document. If an
+- Ebbrim reads formats that Claude Desktop, Codex and ChatGPT do not document. If an
   update changes them, Ebbrim says the data is unavailable rather than showing
   a wrong number.
 - Ebbrim isn't notarized by Apple yet, so the downloaded app needs **Open

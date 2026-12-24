@@ -7,7 +7,7 @@ import ServiceManagement
 enum Edge: String { case left, right, bottom }
 /// Which hover panel is open: one per provider, or the local servers.
 /// `.settings` = the cursor is on the gear chip: the pill stays open, no card.
-enum ActivePanel: Hashable { case none, provider(ProviderKind), servers, settings }
+enum ActivePanel: Hashable { case none, provider(ProviderKind), chats, servers, settings }
 
 final class NotchModel: ObservableObject {
     @Published var active: ActivePanel = .none
@@ -28,8 +28,40 @@ final class NotchModel: ObservableObject {
     /// servers chip shows. Mirrored into NotchLayout so view and hit-testing agree.
     @Published var hiddenKinds: Set<ProviderKind> = [] {
         didSet { NotchLayout.hiddenKinds = hiddenKinds
-                 UserDefaults.standard.set(hiddenKinds.map(\.rawValue), forKey: "notch.hidden") }
+                 if keeps { UserDefaults.standard.set(hiddenKinds.map(\.rawValue), forKey: "notch.hidden") } }
     }
+
+    /// The order the pill draws providers in, and the names the user gave
+    /// them (Settings › Appearance and › Accounts). Mirrored into NotchLayout like hiddenKinds.
+    @Published var order: [ProviderKind] = ProviderKind.allCases {
+        didSet { NotchLayout.order = order
+                 if keeps { UserDefaults.standard.set(order.map(\.rawValue), forKey: "notch.order") } }
+    }
+    /// Puts one provider where another one is.
+    func move(_ from: ProviderKind, to kind: ProviderKind) {
+        guard from != kind, let to = order.firstIndex(of: kind) else { return }
+        var o = order
+        o.removeAll { $0 == from }
+        o.insert(from, at: min(to, o.count))
+        order = o
+    }
+    @Published var names: [ProviderKind: String] = [:] {
+        didSet { NotchLayout.names = names
+                 if keeps { UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: names.map { ($0.key.rawValue, $0.value) }),
+                                                      forKey: "notch.names") } }
+    }
+
+    /// Settings › Appearance: the notch tucks into the edge as a thin curve
+    /// and comes out when the cursor gets there. `revealed` = it is out now.
+    @Published var autoHide = false {
+        didSet { NotchLayout.tucks = autoHide
+                 if keeps { UserDefaults.standard.set(autoHide, forKey: "notch.autohide") } }
+    }
+    @Published var revealed = false
+    /// Off for previews: what they switch must not become the user's setting.
+    var keeps = !UsageFeed.isMock
+    /// Tucked right now. An island (a chat or a limit alert) brings it out by itself.
+    func tucked(island: Bool) -> Bool { autoHide && !revealed && !dragging && !expanded && !island }
 
     var expanded: Bool { active != .none }
 
@@ -37,9 +69,16 @@ final class NotchModel: ObservableObject {
         let d = UserDefaults.standard
         if let e = d.string(forKey: "notch.edge"), let ed = Edge(rawValue: e) { edge = ed }
         if d.object(forKey: "notch.frac") != nil { centerFrac = CGFloat(d.double(forKey: "notch.frac")) }
+        autoHide = d.bool(forKey: "notch.autohide")
         hiddenKinds = Set((d.stringArray(forKey: "notch.hidden") ?? []).compactMap(ProviderKind.init(rawValue:)))
+        let saved = (d.stringArray(forKey: "notch.order") ?? []).compactMap(ProviderKind.init(rawValue:))
+        order = saved + ProviderKind.allCases.filter { !saved.contains($0) }
+        if let n = d.dictionary(forKey: "notch.names") as? [String: String] {
+            names = Dictionary(uniqueKeysWithValues: n.compactMap { k, v in ProviderKind(rawValue: k).map { ($0, v) } })
+        }
     }
     func save() {
+        guard keeps else { return }
         let d = UserDefaults.standard
         d.set(edge.rawValue, forKey: "notch.edge")
         d.set(Double(centerFrac), forKey: "notch.frac")
@@ -58,6 +97,8 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     var onDragEnded: ((NSPoint) -> Void)?
     /// A press on the pill that didn't become a drag (screen point).
     var onClick: ((NSPoint) -> Void)?
+    /// The open card's list, when it scrolls.
+    var list: () -> NSScrollView? = { nil }
     private var pressAt: NSPoint?            // mouse down on the pill, not yet a drag
     private var dragging = false
 
@@ -67,6 +108,11 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         shouldCapture(NSEvent.mouseLocation) ? self : nil
+    }
+    /// `hitTest` gives every event to this view, so the wheel never reaches the
+    /// list's own scroll view: hand it over, wherever on the card the cursor is.
+    override func scrollWheel(with e: NSEvent) {
+        if let list = list() { list.scrollWheel(with: e) } else { super.scrollWheel(with: e) }
     }
     override func mouseDown(with e: NSEvent) {
         if overIcon(NSEvent.mouseLocation) { pressAt = NSEvent.mouseLocation }
@@ -96,14 +142,19 @@ final class NotchController {
     private let panel: NSPanel
     private let feed: UsageFeed
     private let servers: ServerStore
+    private let chats: ChatStore
     private var settingsSink: AnyCancellable?
     private var grab: CGPoint = .zero         // cursor offset from the pill center while dragging
     private var monitors: [Any] = []
     private var closeWork: DispatchWorkItem?
+    private var revealWork: DispatchWorkItem?
+    private var tuckWork: DispatchWorkItem?
+    private var watch: Timer?
 
-    init(feed: UsageFeed, servers: ServerStore) {
+    init(feed: UsageFeed, servers: ServerStore, chats: ChatStore) {
         self.feed = feed
         self.servers = servers
+        self.chats = chats
         self.activity = ActivityTracker(feed: feed)
         model.load()
         let f = Self.screenFrame()
@@ -118,17 +169,19 @@ final class NotchController {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
 
-        let view = NotchView(feed: feed, activity: activity, servers: servers, model: model,
+        let view = NotchView(feed: feed, activity: activity, servers: servers, chats: chats, model: model,
                              onOpen: { [weak self] s in self?.servers.open(s) },
-                             onKill: { [weak self] s in self?.confirmKill(s) })
-        let host = PassthroughHostingView(rootView: view)
+                             onKill: { [weak self] s in self?.confirmKill(s) },
+                             onOpenChat: { c in Self.openApp(for: c) })
+        let host = view.cards
         host.shouldCapture = { [weak self] p in self?.shouldCapture(p) ?? false }
         host.overIcon = { [weak self] p in self?.iconBand().contains(p) ?? false }
         host.onDragBegan = { [weak self] p in self?.beginDrag(at: p) }
         host.onDragMoved = { [weak self] p in self?.dragTo(p) }
         host.onDragEnded = { [weak self] _ in self?.endDrag() }
         host.onClick = { [weak self] p in self?.click(at: p) }
-        panel.contentView = host
+        host.list = { [weak self] in self.flatMap { CardScrollers.list($0.model.active) } }
+        panel.contentView = view
         reposition()
         panel.orderFrontRegardless()
         // The servers chip follows the data layer's switch (Settings › Appearance).
@@ -138,6 +191,16 @@ final class NotchController {
                                              s.codexEnabled ? nil : ProviderKind.codex].compactMap { $0 })
             self?.model.objectWillChange.send()
         }
+        // The Chats chip follows Settings › Appearance.
+        NotchLayout.showChats = chats.chipShows
+        chats.onChange = { [weak self] in
+            guard let self else { return }
+            NotchLayout.showChats = self.chats.chipShows
+            self.model.objectWillChange.send()
+        }
+        let play: (String) -> Void = { name in if !name.isEmpty { NSSound(named: NSSound.Name(name))?.play() } }
+        chats.play = play
+        activity.play = play
 
         let handler: (NSEvent?) -> Void = { [weak self] _ in self?.updateHover() }
         if let g = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged], handler: { handler($0) }) { monitors.append(g) }
@@ -200,8 +263,23 @@ final class NotchController {
     private func inTooltip(_ p: NSPoint) -> Bool {
         tooltipScreenRect().map { $0.insetBy(dx: -12, dy: -12).contains(p) } ?? false
     }
+    private var tucked: Bool { model.tucked(island: chats.notice != nil || activity.current != nil) }
+    /// Where the cursor brings a tucked notch out: the curve itself and a
+    /// little around it. Nothing is captured here, so clicks and scroll bars
+    /// under it keep working.
+    private func curveZone() -> NSRect {
+        let r = NotchLayout.pillRect(edge: model.edge, providers: feed.providers, hovering: false,
+                                     frac: model.centerFrac, size: panel.frame.size)
+        let len = Drop.rest.length + 24, depth = max(6, Drop.rest.depth)
+        switch model.edge {
+        case .left: return screen(CGRect(x: -2, y: r.midY - len / 2, width: depth + 2, height: len))
+        case .right: return screen(CGRect(x: panel.frame.width - depth, y: r.midY - len / 2, width: depth + 2, height: len))
+        case .bottom: return screen(CGRect(x: r.midX - len / 2, y: panel.frame.height - depth, width: len, height: depth + 2))
+        }
+    }
     private func shouldCapture(_ p: NSPoint) -> Bool {
-        iconBand().contains(p) || inTooltip(p)
+        if tucked { return false }
+        return iconBand().contains(p) || inTooltip(p)
     }
 
     // MARK: drag — the pill lifts off as a free capsule, follows the cursor and
@@ -234,12 +312,30 @@ final class NotchController {
         model.centerFrac = NotchLayout.clampFrac(f)
         model.dragging = false
         model.save()
+        if model.autoHide { model.revealed = true; scheduleTuck() }
+    }
+
+    /// While the notch or a card is out, looks where the cursor is now and then:
+    /// a move can get lost (a busy Mac, or the cursor over a window of our own),
+    /// and nothing else would close it.
+    private func keepWatch() {
+        let out = model.expanded || (model.autoHide && model.revealed)
+        if !out { watch?.invalidate(); watch = nil } else if watch == nil {
+            watch = .scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.updateHover() }
+            watch?.tolerance = 0.1
+        }
     }
 
     private func updateHover() {
+        defer { keepWatch() }
         if model.dragging { return }
         let p = NSEvent.mouseLocation
+        if tucked {
+            if curveZone().contains(p) { scheduleReveal() } else { revealWork?.cancel(); revealWork = nil }
+            return
+        }
         if iconBand().contains(p) {
+            if model.autoHide { model.revealed = true }
             // Over the notch: every block (each provider, the servers chip) is
             // its own zone and opens its own panel. Re-evaluated on every move,
             // with hysteresis so resting near a boundary can't flicker.
@@ -251,7 +347,37 @@ final class NotchController {
             }
         } else if model.expanded {
             if inTooltip(p) { cancelClose() } else { scheduleClose() }
+        } else if model.autoHide, model.revealed {
+            scheduleTuck()
         }
+    }
+
+    /// A short dwell, so a cursor that only brushes the edge doesn't call it.
+    private func scheduleReveal() {
+        guard revealWork == nil else { return }
+        let w = DispatchWorkItem { [weak self] in
+            guard let s = self else { return }
+            s.revealWork = nil
+            guard s.tucked, s.curveZone().contains(NSEvent.mouseLocation) else { return }
+            s.model.revealed = true
+            // The drop first, its card once the pill has formed.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.updateHover() }
+        }
+        revealWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07, execute: w)
+    }
+
+    /// Back into the edge once the cursor has really left.
+    private func scheduleTuck() {
+        guard tuckWork == nil else { return }
+        let w = DispatchWorkItem { [weak self] in
+            guard let s = self else { return }
+            s.tuckWork = nil
+            let p = NSEvent.mouseLocation
+            if !s.iconBand().contains(p), !s.model.expanded, !s.model.dragging { s.model.revealed = false }
+        }
+        tuckWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
     }
 
     /// Close after a short grace period, so crossing the small gap between the
@@ -262,10 +388,14 @@ final class NotchController {
             guard let s = self else { return }
             s.closeWork = nil
             let p = NSEvent.mouseLocation
-            if !s.iconBand().contains(p) && !s.inTooltip(p) { s.setActive(.none) }
+            if !s.iconBand().contains(p) && !s.inTooltip(p) {
+                // A notch that tucks away leaves together with its card.
+                s.setActive(.none)
+                if s.model.autoHide { s.model.revealed = false }
+            }
         }
         closeWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (model.autoHide ? 0.25 : 0.15), execute: w)
     }
     private func cancelClose() { closeWork?.cancel(); closeWork = nil }
 
@@ -276,6 +406,7 @@ final class NotchController {
         switch NotchLayout.item(at: along, items(), current: model.active, horizontal) {
         case .settings?, .setup?:              // gear, or "+" on a source still to set up
             setActive(.none)
+            if model.autoHide { scheduleTuck() }
             openSettings()
         case .connect(let k)?:                 // "+ Claude" / "+ Codex": reconnect right here
             feed.perform(k == .claude ? .setClaude(true) : .setCodex(true))
@@ -284,21 +415,70 @@ final class NotchController {
         }
     }
 
+    /// Shows the "What Ebbrim reads" panel; set by the app.
+    var onAccess: () -> Void = {}
+    /// For the menu: what the notch shows.
+    var showsChats: Bool { get { chats.showChip } set { chats.showChip = newValue } }
+
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
+    private var tuneWindow: NSWindow?
 
-    /// Settings: sources (connect / disconnect), Open at Login, edge.
+    /// A chat in the card was clicked: open that very chat in Claude Desktop or
+    /// Codex, by the link those apps give out themselves. A terminal chat only
+    /// brings its terminal app forward.
+    static func openApp(for chat: ChatItem) {
+        if let pid = chat.terminal {
+            if let app = TerminalApp.of(pid) {
+                NSWorkspace.shared.openApplication(at: app.url, configuration: NSWorkspace.OpenConfiguration())
+            }
+            return
+        }
+        let id = chat.kind == .claude ? "com.anthropic.claudefordesktop" : "com.openai.codex"
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+        guard let link = chat.link else {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+            return
+        }
+        // Handed to that very app, so no other one can pick the link up.
+        NSWorkspace.shared.open([link], withApplicationAt: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    /// Settings: a sidebar of sections (Accounts, Chats, Notifications,
+    /// Appearance, General) under a transparent title bar, traffic lights over the sidebar.
     func openSettings() {
         if settingsWindow == nil {
-            settingsWindow = Self.window(title: "Settings", size: NSSize(width: 560, height: 600), plainTitleBar: true,
+            settingsWindow = Self.window(title: "Settings", size: NSSize(width: SettingsView.size.width, height: SettingsView.size.height),
                                          root: SettingsView(
-                feed: feed, model: model,
+                feed: feed, model: model, chats: chats, alerts: activity,
                 onEdge: { [weak self] e in self?.setEdge(e) },
                 onRefresh: { [weak self] in self?.feed.requestRefresh() },
-                onWelcome: { [weak self] in self?.openOnboarding() }))
+                onWelcome: { [weak self] in self?.openOnboarding() },
+                onAccess: { [weak self] in self?.onAccess() },
+                onQuit: { NSApp.terminate(nil) },
+                onTune: { [weak self] in self?.openTuning() }))
         }
+        // Its rows are dragged to reorder: only the title bar moves the window.
+        settingsWindow?.isMovableByWindowBackground = false
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// The bench for the tucked-away notch. While it is open the notch on the
+    /// screen edge shows the state chosen there.
+    func openTuning() {
+        if tuneWindow == nil {
+            let w = Self.window(title: "Shape and light", size: NSSize(width: TuneView.size.width, height: TuneView.size.height),
+                                root: TuneView(model: model))
+            w.isMovableByWindowBackground = false          // sliders are dragged
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+                CurveLooks.shared.shown = nil
+            }
+            tuneWindow = w
+        }
+        if CurveLooks.shared.shown == nil { CurveLooks.shared.shown = .working }
+        NSApp.activate(ignoringOtherApps: true)
+        tuneWindow?.makeKeyAndOrderFront(nil)
     }
 
     /// The welcome tour (first launch, or "Show the welcome tour" in Settings).
@@ -377,8 +557,11 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let used = feed.providers.first { $0.kind == .claude }?.headlineUsed
-        menu.addItem(header(used.map { "Claude — \(Int($0.rounded()))% used" } ?? "Ebbrim"))
+        // What is left, like the notch itself.
+        let left = NotchLayout.ordered(feed.providers).compactMap { p in
+            p.leftPercent.map { "\(NotchLayout.name(p)): \(Theme.pct($0)) left" }
+        }
+        for line in left.isEmpty ? ["Ebbrim"] : left { menu.addItem(header(line)) }
         menu.addItem(.separator())
         menu.addItem(action("Refresh", #selector(refresh)))
         let pos = NSMenuItem(title: "Position", action: nil, keyEquivalent: "")
@@ -388,13 +571,28 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         sub.addItem(action("Bottom", #selector(edgeBottom)))
         pos.submenu = sub
         menu.addItem(pos)
+        let show = NSMenuItem(title: "Show in the Notch", action: nil, keyEquivalent: "")
+        let shown = NSMenu()
+        shown.autoenablesItems = false
+        for kind in notch?.model.order ?? [] {
+            let on = kind == .claude ? feed.settings.claudeEnabled : feed.settings.codexEnabled
+            let i = toggle(kind == .claude ? "Claude" : "Codex", on: on && !(notch?.model.hiddenKinds.contains(kind) ?? false), #selector(toggleShown(_:)))
+            i.representedObject = kind.rawValue
+            i.isEnabled = on
+            shown.addItem(i)
+        }
+        shown.addItem(toggle("Chats", on: notch?.showsChats ?? false, #selector(toggleChats)))
+        shown.addItem(toggle("Local Servers", on: feed.settings.serversEnabled, #selector(toggleServers)))
+        show.submenu = shown
+        menu.addItem(show)
+        menu.addItem(toggle("Tuck Away Until Hover", on: notch?.model.autoHide ?? false, #selector(toggleAutoHide)))
+        menu.addItem(action("Shape and Light…", #selector(openTuning)))
         menu.addItem(.separator())
-        menu.addItem(toggle("Show Codex", on: feed.settings.codexEnabled, #selector(toggleCodex)))
         menu.addItem(toggle("Claude Code in Terminal", on: feed.settings.terminalConnected, #selector(toggleTerminal)))
         menu.addItem(toggle("Open at Login", on: feed.settings.launchAtLogin, #selector(toggleLogin)))
         menu.addItem(.separator())
         menu.addItem(action("Settings…", #selector(openSettings)))
-        menu.addItem(action("About Access", #selector(showAbout)))
+        menu.addItem(action("What Ebbrim Reads", #selector(showAbout)))
         menu.addItem(action("Uninstall Ebbrim…", #selector(uninstall)))
         menu.addItem(.separator())
         menu.addItem(action("Quit Ebbrim", #selector(quit)))
@@ -414,11 +612,18 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     @objc private func edgeRight() { notch?.setEdge(.right) }
     @objc private func edgeLeft() { notch?.setEdge(.left) }
     @objc private func edgeBottom() { notch?.setEdge(.bottom) }
+    @objc private func toggleAutoHide() { notch?.model.autoHide.toggle() }
     @objc private func quit() { NSApplication.shared.terminate(nil) }
     @objc private func showAbout() { app?.showAccessPanel() }
     @objc private func openSettings() { notch?.openSettings() }
+    @objc private func openTuning() { notch?.openTuning() }
     @objc private func uninstall() { feed.perform(.uninstall) }
-    @objc private func toggleCodex() { feed.perform(.setCodex(!feed.settings.codexEnabled)) }
+    @objc private func toggleShown(_ i: NSMenuItem) {
+        guard let k = (i.representedObject as? String).flatMap(ProviderKind.init(rawValue:)), let m = notch?.model else { return }
+        if m.hiddenKinds.contains(k) { m.hiddenKinds.remove(k) } else { m.hiddenKinds.insert(k) }
+    }
+    @objc private func toggleChats() { notch?.showsChats.toggle() }
+    @objc private func toggleServers() { feed.perform(.setServers(!feed.settings.serversEnabled)) }
     @objc private func toggleTerminal() { feed.perform(.setTerminal(!feed.settings.terminalConnected)) }
     @objc private func toggleLogin() { feed.perform(.setLaunchAtLogin(!feed.settings.launchAtLogin)) }
 
@@ -450,6 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var menu: StatusMenuController?
     let feed = UsageFeed.isMock ? UsageFeed.mock() : UsageFeed()
     let servers = ServerStore()
+    let chats = ChatStore()
     private var aggregator: UsageAggregator?
     private var desktop: DesktopCacheSource?
     private var codex: CodexSource?
@@ -461,10 +667,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func flag(_ key: String) -> Bool { SourceSwitches.isOn(key) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        MainActor.assumeIsolated { Snapshots.runIfAsked(feed: feed) }   // preview renders, then quits
         retireOtherInstances()
-        let n = NotchController(feed: feed, servers: servers)
+        let n = NotchController(feed: feed, servers: servers, chats: chats)
         notch = n
+        n.onAccess = { [weak self] in self?.showAccessPanel() }
         menu = StatusMenuController(feed: feed, notch: n, app: self)
+        NSApp.mainMenu = Self.keyMenu()
+        chats.start()
         guard !UsageFeed.isMock else { servers.start(); return }
         if serversEnabled { servers.start() }
         feed.onAction = { [weak self] in self?.apply($0) }
@@ -492,6 +702,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !UserDefaults.standard.bool(forKey: "onboarded") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.notch?.openOnboarding() }
         }
+        // `EBBRIM_TUNE=1` opens the bench for the tucked-away notch at launch.
+        if ProcessInfo.processInfo.environment["EBBRIM_TUNE"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.notch?.openTuning() }
+        }
+        // Preview: `EBBRIM_MOCK=1 EBBRIM_SETTINGS=1 …` opens Settings at launch.
+        if ProcessInfo.processInfo.environment["EBBRIM_SETTINGS"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.notch?.openSettings() }
+        }
+    }
+
+    /// Ebbrim shows no menu bar of its own, but its windows need the usual
+    /// keys: close, quit, and copy and paste in the name field.
+    private static func keyMenu() -> NSMenu {
+        func sub(_ title: String, _ items: [(String, Selector, String)]) -> NSMenuItem {
+            let m = NSMenu(title: title), i = NSMenuItem()
+            for (t, s, k) in items { m.addItem(withTitle: t, action: s, keyEquivalent: k) }
+            i.submenu = m
+            return i
+        }
+        let main = NSMenu()
+        main.addItem(sub("Ebbrim", [("Quit Ebbrim", #selector(NSApplication.terminate(_:)), "q")]))
+        main.addItem(sub("Edit", [("Undo", Selector(("undo:")), "z"), ("Redo", Selector(("redo:")), "Z"),
+                                  ("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
+                                  ("Paste", #selector(NSText.paste(_:)), "v"), ("Select All", #selector(NSText.selectAll(_:)), "a")]))
+        main.addItem(sub("Window", [("Close", #selector(NSWindow.performClose(_:)), "w"),
+                                    ("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")]))
+        return main
     }
 
     func applicationWillTerminate(_ notification: Notification) {

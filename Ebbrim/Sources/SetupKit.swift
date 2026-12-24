@@ -136,52 +136,6 @@ struct SourceRow: View {
     }
 }
 
-/// "Appearance": what the notch shows. One switch per item, nothing else.
-/// Claude / Codex only hide from the notch (they keep being read); Local
-/// servers stops scanning too. A disconnected source can't be shown.
-struct AppearanceRow: View {
-    let source: SetupSource
-    @ObservedObject var feed: UsageFeed
-    @ObservedObject var model: NotchModel
-
-    var body: some View {
-        let available = isAvailable
-        HStack(spacing: 12) {
-            SourceIcon(source: source, size: 28)
-            Text(source.title).font(SetupStyle.rowTitle).foregroundStyle(.white)
-            Spacer(minLength: 12)
-            SetupToggle(isOn: available && isOn) { set($0) }
-                .disabled(!available)
-                .opacity(available ? 1 : 0.35)
-        }
-        .padding(.vertical, 11)
-    }
-
-    private var isAvailable: Bool {
-        switch source {
-        case .claudeDesktop: return feed.settings.claudeEnabled
-        case .codex: return feed.settings.codexEnabled
-        default: return true
-        }
-    }
-    private var isOn: Bool {
-        switch source {
-        case .claudeDesktop: return !model.hiddenKinds.contains(.claude)
-        case .codex: return !model.hiddenKinds.contains(.codex)
-        case .servers: return feed.settings.serversEnabled
-        case .terminal: return false
-        }
-    }
-    private func set(_ on: Bool) {
-        switch source {
-        case .claudeDesktop: if on { model.hiddenKinds.remove(.claude) } else { model.hiddenKinds.insert(.claude) }
-        case .codex: if on { model.hiddenKinds.remove(.codex) } else { model.hiddenKinds.insert(.codex) }
-        case .servers: feed.perform(.setServers(on))
-        case .terminal: break
-        }
-    }
-}
-
 struct SourceIcon: View {
     let source: SetupSource
     var size: CGFloat = 42
@@ -197,10 +151,10 @@ struct SourceIcon: View {
         }
         .frame(width: size, height: size)
         .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
+            RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
                 .fill(LinearGradient(colors: [Color(white: 0.2), Color(white: 0.11)], startPoint: .top, endPoint: .bottom))
         )
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
+        .overlay(RoundedRectangle(cornerRadius: size * 0.27, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
     }
 }
 
@@ -242,6 +196,7 @@ struct TextButton: View {
 /// and only asks for a change; the data layer decides.
 struct SetupToggle: View {
     let isOn: Bool
+    var label = ""
     let onChange: (Bool) -> Void
     var body: some View {
         Button { onChange(!isOn) } label: {
@@ -255,6 +210,9 @@ struct SetupToggle: View {
                 .animation(.spring(duration: 0.3, bounce: 0.25), value: isOn)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityValue(isOn ? "On" : "Off")
+        .accessibilityAddTraits(.isToggle)
     }
 }
 
@@ -291,10 +249,109 @@ struct EdgePicker: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
-/// Local servers, full size like Open at Login: what it shows and its switch
+/// Always there, or tucked into the edge: two tiles with a tiny screen each,
+/// the second showing the curve itself.
+struct PresencePicker: View {
+    let edge: Edge
+    let autoHide: Bool
+    let set: (Bool) -> Void
+    var body: some View {
+        HStack(spacing: 10) {
+            tile(false, "Always visible", "The notch stays on the edge")
+            tile(true, "Tucked away", "A soft light until you hover it")
+        }
+    }
+
+    private func tile(_ hides: Bool, _ title: String, _ detail: String) -> some View {
+        let on = autoHide == hides
+        let across = edge == .bottom
+        return Button { set(hides) } label: {
+            VStack(spacing: 10) {
+                ZStack(alignment: edge == .left ? .leading : edge == .right ? .trailing : .bottom) {
+                    Rectangle().fill(LinearGradient(colors: [Color(white: 0.3), Color(white: 0.2)], startPoint: .top, endPoint: .bottom))
+                    if hides {
+                        EdgeCurve(edge: edge, state: .yourTurn)
+                            .scaleEffect(0.8, anchor: edge == .left ? .leading : edge == .right ? .trailing : .bottom)
+                            .frame(width: across ? nil : EdgeCurve.box, height: across ? EdgeCurve.box : 78)
+                    } else {
+                        UnevenRoundedRectangle(
+                            topLeadingRadius: edge == .left ? 0 : 6, bottomLeadingRadius: edge == .right ? 6 : 0,
+                            bottomTrailingRadius: edge == .left ? 6 : 0, topTrailingRadius: edge == .right ? 0 : 6, style: .continuous)
+                            .fill(.black)
+                            .frame(width: across ? 54 : 13, height: across ? 12 : 48)
+                    }
+                }
+                .frame(height: 78)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(spacing: 2) {
+                    Text(title).font(.custom("Inter", size: 12).weight(.medium))
+                        .foregroundStyle(on ? .white : .white.opacity(0.7))
+                    Text(detail).font(.custom("Inter", size: 11)).foregroundStyle(.white.opacity(0.5))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 12)
+            .background(Color.white.opacity(on ? 0.1 : 0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(on ? SetupStyle.accent.opacity(0.6) : .clear, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// What the curve's light means, each with the curve itself.
+struct CurveLegend: View {
+    var body: some View {
+        HStack(spacing: 0) {
+            item(.working, "Chats working")
+            item(.yourTurn, "A chat waits for you")
+            item(.low, "A limit is nearly out")
+        }
+        .padding(.vertical, 14)
+    }
+    private func item(_ s: CurveState, _ text: String) -> some View {
+        VStack(spacing: 8) {
+            EdgeCurve(edge: .bottom, state: s)
+                .frame(width: 104, height: 28, alignment: .bottom)
+                .background(LinearGradient(colors: [Color(white: 0.3), Color(white: 0.2)], startPoint: .top, endPoint: .bottom),
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            Text(text).font(SetupStyle.rowBody).foregroundStyle(.white.opacity(0.6))
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+/// The dark tile icons sit on.
+struct IconTile: ViewModifier {
+    var size: CGFloat = 32
+    func body(content: Content) -> some View {
+        content.frame(width: size, height: size)
+            .background(RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                .fill(LinearGradient(colors: [Color(white: 0.2), Color(white: 0.11)], startPoint: .top, endPoint: .bottom)))
+            .overlay(RoundedRectangle(cornerRadius: size * 0.27, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
+    }
+}
+
+/// A row's own icon, on the same tile as the source icons.
+struct RowIcon: View {
+    let symbol: String
+    var color: Color = .white
+    var size: CGFloat = 32
+    var body: some View {
+        Image(systemName: symbol).font(.system(size: size * 0.4, weight: .medium)).foregroundStyle(color)
+            .modifier(IconTile(size: size))
+    }
+}
+
+/// Local servers in the welcome tour: what it shows and its switch
 /// (feed.perform(.setServers): off stops the scanning too).
 struct ServersRow: View {
     @ObservedObject var feed: UsageFeed
@@ -303,12 +360,12 @@ struct ServersRow: View {
             SourceIcon(source: .servers)
             VStack(alignment: .leading, spacing: 3) {
                 Text("Local servers").font(SetupStyle.rowTitle).foregroundStyle(.white)
-                Text("Shows the dev servers running on this Mac — project, port, CPU and memory — so you can open or stop them from the notch.")
+                Text("The dev servers running on this Mac, with their port, CPU and memory. Open or stop them from the notch.")
                     .font(SetupStyle.rowBody).foregroundStyle(.white.opacity(0.55))
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 12)
-            SetupToggle(isOn: feed.settings.serversEnabled) { feed.perform(.setServers($0)) }
+            SetupToggle(isOn: feed.settings.serversEnabled, label: "Show Local servers") { feed.perform(.setServers($0)) }
         }
         .padding(.vertical, 14)
     }
@@ -321,10 +378,7 @@ struct UninstallRow: View {
     @State private var hover = false
     var body: some View {
         HStack(spacing: 14) {
-            Image(systemName: "trash").font(.system(size: 16, weight: .medium)).foregroundStyle(Theme.red.opacity(0.9))
-                .frame(width: 42, height: 42)
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(LinearGradient(colors: [Color(white: 0.2), Color(white: 0.11)], startPoint: .top, endPoint: .bottom)))
+            RowIcon(symbol: "trash", color: Theme.red.opacity(0.9))
             VStack(alignment: .leading, spacing: 3) {
                 Text("Uninstall Ebbrim").font(SetupStyle.rowTitle).foregroundStyle(.white)
                 Text("Removes the app, its settings and data, and gives your Claude Code statusLine back.")
@@ -353,10 +407,7 @@ struct LoginRow: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            Image(systemName: "power").font(.system(size: 17, weight: .semibold)).foregroundStyle(SetupStyle.accent)
-                .frame(width: 42, height: 42)
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(LinearGradient(colors: [Color(white: 0.2), Color(white: 0.11)], startPoint: .top, endPoint: .bottom)))
+            RowIcon(symbol: "power")
             VStack(alignment: .leading, spacing: 3) {
                 Text("Open at Login").font(SetupStyle.rowTitle).foregroundStyle(.white)
                 Text("Keep the notch there every time you start your Mac.")
@@ -368,7 +419,7 @@ struct LoginRow: View {
                 }
             }
             Spacer(minLength: 12)
-            SetupToggle(isOn: feed.settings.launchAtLogin) { on in
+            SetupToggle(isOn: feed.settings.launchAtLogin, label: "Open at Login") { on in
                 feed.perform(.setLaunchAtLogin(on))
                 // The data layer answers right away; give it a beat before judging.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { asked = on }

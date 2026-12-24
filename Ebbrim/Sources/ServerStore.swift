@@ -24,6 +24,9 @@ final class ServerStore: ObservableObject {
     private let pollInterval: TimeInterval = 6
     private var timer: Timer?
 
+    /// `sample`: fixed rows for checks; the live list comes from `start()`.
+    init(sample: [LocalServer] = []) { servers = sample }
+
     /// Process command names that are apps/daemons, never the user's dev servers.
     private static let deny = [
         "rapportd", "controlce", "control center", "raycast", "figma", "engram",

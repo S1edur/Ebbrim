@@ -146,7 +146,7 @@ struct OnboardingView: View {
                      detail: "Ebbrim itself makes no network requests.")
                 Hairline()
                 Fact(icon: "internaldrive", title: "Data stays on this Mac",
-                     detail: "Only usage numbers, read from files your apps already write.")
+                     detail: "Usage, and what your chats are doing, read from files your apps already write.")
                 Hairline()
                 Fact(icon: "switch.2", title: "You stay in control",
                      detail: "Disconnect Claude Code or turn Codex off at any time in Settings.")

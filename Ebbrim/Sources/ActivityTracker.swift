@@ -8,7 +8,7 @@ import Combine
 /// The island is an alert, not an activity meter. Per provider and per
 /// session window (one `resetsAt`) it shows at most twice:
 /// 1. once when the current pace runs the session out before it resets (risk, yellow);
-/// 2. once more, in red, when it's critical: 10% or less left, or out within 30 min.
+/// 2. once more, in red, when it's critical: out within 30 min, or 10% or less left that won't last.
 /// If the first sighting is already critical, only the red one shows. A new
 /// window starts over. What was shown is remembered across launches.
 final class ActivityTracker: ObservableObject {
@@ -24,6 +24,19 @@ final class ActivityTracker: ObservableObject {
 
     /// The island to show right now, if any (one provider at a time).
     @Published private(set) var current: Activity?
+
+    /// Settings › Notifications: raise limit alerts at all, and their sound ("" = none).
+    @Published var alertsOn = UserDefaults.standard.object(forKey: "limits.notify") as? Bool ?? true {
+        didSet { if keeps { UserDefaults.standard.set(alertsOn, forKey: "limits.notify") }
+                 if alertsOn { evaluate(now: Date()) } else { hideWork?.cancel(); current = nil } }
+    }
+    @Published var sound = UserDefaults.standard.string(forKey: "limits.sound") ?? "" {
+        didSet { if keeps { UserDefaults.standard.set(sound, forKey: "limits.sound") } }
+    }
+    /// Plays a named system sound; set by the app.
+    var play: (String) -> Void = { _ in }
+    /// False for pictures and checks: nothing is saved, so no real alert counts as shown.
+    private let keeps: Bool
 
     /// One reading of a provider's session usage.
     struct Sample: Equatable { var at: Date; var used: Double }
@@ -45,7 +58,8 @@ final class ActivityTracker: ObservableObject {
     private var timer: Timer?
     private var hideWork: DispatchWorkItem?
 
-    init(feed: UsageFeed) {
+    init(feed: UsageFeed, keeps: Bool = !UsageFeed.isMock) {
+        self.keeps = keeps
         stage = Self.loadStage()
         bag = feed.$providers.sink { [weak self] in self?.ingest($0) }
         // Re-check on a clock too: the pace changes as time passes.
@@ -80,7 +94,9 @@ final class ActivityTracker: ObservableObject {
     }
 
     private func evaluate(now: Date) {
-        for p in latest where p.freshness == .live {
+        guard alertsOn else { return }
+        // One left out of the notch has no place to raise an alert from.
+        for p in latest where p.freshness == .live && !NotchLayout.hiddenKinds.contains(p.kind) {
             // The window that limits the plan: the 5-hour session, or the
             // week when the plan has no session (Max 20x).
             guard let s = p.windows.first(where: { $0.span == .session }) ?? p.windows.first(where: { $0.span == .weekly }),
@@ -93,8 +109,9 @@ final class ActivityTracker: ObservableObject {
 
             let pace = SessionPace(s, now: now, recent: weekly ? nil : recentPace(p.kind, now: now))
             let soon = pace.runsOutAt.map { $0.timeIntervalSince(now) <= (weekly ? criticalSoonWeek : criticalSoon) } ?? false
-            let critical = pace.left <= criticalLeft || soon
             let risk = pace.runsOutAt != nil
+            // A small rest that lasts until the reset raises no alert.
+            let critical = pace.left <= 0 || soon || (risk && pace.left <= criticalLeft)
 
             var show: Activity.Severity?
             if critical, st.shown < 2 { show = .critical }
@@ -112,6 +129,7 @@ final class ActivityTracker: ObservableObject {
 
     private func present(_ a: Activity) {
         current = a
+        play(sound)
         hideWork?.cancel()
         let w = DispatchWorkItem { [weak self] in self?.current = nil }
         hideWork = w
@@ -128,7 +146,7 @@ final class ActivityTracker: ObservableObject {
         return out
     }
     private func saveStage() {
-        guard !UsageFeed.isMock else { return }   // mock data: don't remember fake alerts
+        guard keeps else { return }
         var d: [String: [Int]] = [:]
         for (k, v) in stage { d[k.rawValue] = [v.window, v.shown] }
         UserDefaults.standard.set(d, forKey: Self.key)
@@ -175,18 +193,6 @@ extension ActivityTracker.Activity {
         return "Resets in \(Self.long(max(0, r.timeIntervalSince(now))))"
     }
 
-    /// compact(), with days past a day: "1d 23h".
-    static func long(_ t: TimeInterval) -> String {
-        guard t >= 24 * 3600 else { return compact(t, floor: 60) }
-        let d = Int(t) / 86400, h = (Int(t) % 86400) / 3600
-        return h == 0 ? "\(d)d" : "\(d)d \(h)h"
-    }
-
-    /// 45s→"1m", 50m→"50m", 1h05→"1h", 2h15→"2h 15m"
-    static func compact(_ t: TimeInterval, floor: TimeInterval) -> String {
-        let s = max(t, floor)
-        let h = Int(s) / 3600, m = (Int(s) % 3600) / 60
-        if h == 0 { return "\(max(1, m))m" }
-        return m < 5 ? "\(h)h" : "\(h)h \(m)m"
-    }
+    static func long(_ t: TimeInterval) -> String { When.long(t) }
+    static func compact(_ t: TimeInterval, floor: TimeInterval) -> String { When.compact(t, floor: floor) }
 }

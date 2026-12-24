@@ -13,6 +13,7 @@ enum AccessText {
         Codex: asks Codex's built-in helper, which talks to OpenAI with Codex's own login. \
         Ebbrim never sees that login — \(codexEnabled ? state(codex, now) : "off").
         Claude Code in Terminal: \(terminalConnected ? "connected" : "not connected").
+        Chats: titles, questions and whether they are working, from the files Claude, Codex and ChatGPT keep. Turn it off in Settings › Chats.
 
         • No tokens, Keychain or passwords.
         • Ebbrim itself never goes online.

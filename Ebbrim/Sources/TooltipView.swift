@@ -58,7 +58,7 @@ struct ProviderPanel: View {
                         if pace.left <= 0 { UsedUpSection(pace: pace, now: now) }
                         else { PaceSection(pace: pace, week: week, now: now, onGrow: onGrow) }
                     }
-                    if session != nil, let w = weekly { WeeklyRow(window: w) }
+                    if session != nil, let w = weekly { WeeklyRow(window: w, now: now) }
                     ForEach(others) { OtherRow(window: $0) }
                 }
             }
@@ -71,7 +71,7 @@ struct ProviderPanel: View {
                 HStack(spacing: 6) {
                     HStack(spacing: 5) {
                         ProviderLogo(kind: provider.kind, size: 14, color: ProviderTint.logo(provider.kind))
-                        Text(provider.name)
+                        Text(NotchLayout.name(provider))
                             .font(CardType.title).tracking(-0.15)
                             .foregroundStyle(.white)
                     }
@@ -101,12 +101,7 @@ struct ProviderPanel: View {
         case .unavailable: Text("Unavailable")
         case .live, .stale:
             if let h = hero, let r = h.resetsAt {
-                let what = h.span == .session ? "Session" : "Weekly session"   // Max 20x: the week is the session
-                if h.usedPercent >= 100 {
-                    Text("\(what) limit reached").lineLimit(1)
-                } else {
-                    Text("\(what) resets \(When.phrase(r, now: now))").lineLimit(1)
-                }
+                Text(When.sessionLine(usedPercent: h.usedPercent, resetsAt: r, now: now)).lineLimit(1)
             } else {
                 Text(provider.sourceLabel)
             }
@@ -130,31 +125,6 @@ enum CardMetrics {
     static let pad: CGFloat = 12
     static let radius: CGFloat = 14
     static let gap: CGFloat = 8           // between the pill and the card
-}
-
-/// "in 2h 14m" within a day, "on Wed 8:00pm" further out; "at 6:40pm" /
-/// "on Mon 5:00pm" for a moment in time.
-enum When {
-    static func phrase(_ d: Date, now: Date) -> String {
-        let t = d.timeIntervalSince(now)
-        if t < 24 * 3600 { return "in \(ActivityTracker.Activity.compact(max(0, t), floor: 60))" }
-        return "on \(day.string(from: d))"
-    }
-    static func at(_ d: Date, now: Date) -> String {
-        d.timeIntervalSince(now) < 20 * 3600 ? time.string(from: d) : dayHour.string(from: d)
-    }
-    static let dayHour: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "EEE ha"; f.amSymbol = "am"; f.pmSymbol = "pm"; return f
-    }()
-    static let day: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "EEE h:mma"; f.amSymbol = "am"; f.pmSymbol = "pm"; return f
-    }()
-    static let time: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "h:mma"; f.amSymbol = "am"; f.pmSymbol = "pm"; return f
-    }()
 }
 
 /// How fast a window is being used right now and whether what's left lasts.
@@ -217,11 +187,7 @@ struct SessionPace: Equatable {
         }
     }
 
-    var level: UsageLevel {
-        if left <= 10 { return .critical }
-        if left <= 30 || runsOutAt != nil { return .warning }
-        return .normal
-    }
+    var level: UsageLevel { .of(left: left, runsOut: runsOutAt != nil) }
 }
 
 /// Session pace measured over the last minutes of readings.
@@ -254,6 +220,15 @@ struct WeekOutlook: Equatable {
 /// White → yellow → red: the color story of the meter, its glow and the card.
 enum UsageLevel: Equatable {
     case normal, warning, critical
+
+    /// A color only when what's left won't last until the reset at this pace:
+    /// yellow, and red for the last 10%. A small rest that does last is nothing
+    /// to warn about. Used up is always red.
+    static func of(left: Double, runsOut: Bool) -> UsageLevel {
+        if left <= 0 { return .critical }
+        guard runsOut else { return .normal }
+        return left <= 10 ? .critical : .warning
+    }
     var color: Color {
         switch self {
         case .normal: return .white
@@ -397,7 +372,7 @@ private struct MeasuringLabel: View {
                 .foregroundStyle(.white.opacity(0.55))
                 .modifier(Shimmer())
             if let r = readyAt {
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                TimelineView(.periodic(from: .now, by: shown ? 1 : 3600)) { ctx in    // a hidden card stands still
                     let t = Int(max(0, r.timeIntervalSince(ctx.date)))
                     Text(String(format: "%d:%02d", t / 60, t % 60))
                         .font(CardType.caption.weight(.medium))
@@ -659,9 +634,10 @@ private struct PaceMeterCanvas: View, Animatable {
 private struct UsedUpSection: View {
     let pace: SessionPace
     let now: Date
+    @Environment(\.cardShown) private var shown
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+        TimelineView(.periodic(from: .now, by: shown ? 1 : 3600)) { ctx in    // a hidden card stands still
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if let r = pace.resetsAt {
                     let t = max(0, r.timeIntervalSince(ctx.date))
@@ -689,14 +665,14 @@ private struct UsedUpSection: View {
     }
 }
 
-/// "◔ Weekly left 59%  ·  ↻ Wed 8:00pm" (Figma 2190:23975, plans with a session).
+/// "◔ Weekly left 59%  ·  ↻ Wed 8:00pm" (Figma 2190:23975, plans with a
+/// session); "↻ 2d 4h" once the reset is close (When.reset).
 private struct WeeklyRow: View {
     let window: LimitWindow
+    let now: Date
 
     private var left: Double { max(0, 100 - window.usedPercent) }
-    private var level: UsageLevel {
-        left <= 10 ? .critical : left <= 30 ? .warning : .normal
-    }
+    private var level: UsageLevel { .of(left: left, runsOut: WeekOutlook(window, now: now).runsOutAt != nil) }
 
     var body: some View {
         HStack(spacing: 4) {
@@ -711,7 +687,7 @@ private struct WeeklyRow: View {
             Spacer(minLength: 6)
             if let r = window.resetsAt {
                 Image(systemName: "arrow.clockwise").font(CardType.caption)
-                Text(When.day.string(from: r))
+                Text(When.reset(r, now: now))
             }
         }
         .font(CardType.caption).tracking(0.05)

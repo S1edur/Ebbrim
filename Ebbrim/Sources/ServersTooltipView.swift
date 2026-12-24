@@ -1,16 +1,14 @@
 import SwiftUI
 
 /// Hover card content for local dev servers (Figma 2192:24987): header with
-/// the active count, a list that scrolls past a max height with a fade at
-/// the bottom, and the totals underneath.
+/// the active count, a list that scrolls past a max height with a fade on
+/// whichever edge has more rows behind it, and the totals underneath.
 struct ServersTooltipView: View {
     let servers: [LocalServer]
-    var extra: Int = 0
     let onOpen: (LocalServer) -> Void
     let onKill: (LocalServer) -> Void
 
     static let listMaxH: CGFloat = 166
-    @State private var listH: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -36,7 +34,7 @@ struct ServersTooltipView: View {
                 Text("Local servers").font(CardType.title).tracking(-0.15).foregroundStyle(.white)
             }
             Spacer(minLength: 8)
-            let n = servers.count + extra
+            let n = servers.count
             Text(n == 0 ? "None active" : "\(n) active")
                 .font(.custom("Inter", size: 13).weight(.medium).monospacedDigit())
                 .tracking(-0.2)
@@ -45,38 +43,16 @@ struct ServersTooltipView: View {
         }
     }
 
-    private var rows: some View {
-        VStack(spacing: 6) {
-            ForEach(servers) { ServerRow(server: $0, onOpen: onOpen, onKill: onKill) }
-        }
-        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listH = $0 }
-    }
-
-    @ViewBuilder private var list: some View {
-        let scrolls = listH > Self.listMaxH
-        if !scrolls {
-            rows
-        } else {
-            scroller
-        }
-    }
-
-    private var scroller: some View {
-        ScrollView(.vertical) { rows }
-            .scrollIndicators(.never)
-            .frame(height: Self.listMaxH)
-            .mask {
-                // Fade the last rows out when there's more to scroll to.
-                LinearGradient(stops: [.init(color: .black, location: 0),
-                                       .init(color: .black, location: 0.86),
-                                       .init(color: .clear, location: 1)],
-                               startPoint: .top, endPoint: .bottom)
+    private var list: some View {
+        CardScroll(panel: .servers, maxH: Self.listMaxH) {
+            VStack(spacing: 6) {
+                ForEach(servers) { ServerRow(server: $0, onOpen: onOpen, onKill: onKill) }
             }
+        }
     }
 
     private var footer: some View {
         HStack {
-            if extra > 0 { Text("+\(extra) more") }
             Spacer()
             Text(String(format: "%.0f%% CPU · %d MB", totalCPU, totalMem))
         }
